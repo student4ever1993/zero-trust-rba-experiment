@@ -1,0 +1,9 @@
+# Dataset (9 GB, download from Kaggle - see README)
+*.csv
+!results.csv
+
+# Local environment
+.venv/
+__pycache__/
+.claude/
+*.png
