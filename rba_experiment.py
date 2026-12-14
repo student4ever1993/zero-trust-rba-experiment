@@ -1,207 +1,357 @@
 #!/usr/bin/env python3
 """
-rba_experiment.py  -  Data experiment for RQ3 (Section 5.3, Table 5.2)
-
-Simulates sign-in policies on the public RBA dataset of Wiefling et al.
-(synthesized from 33M+ sign-ins of a large Norwegian SSO service):
-    https://www.kaggle.com/datasets/dasgroup/rba-dataset   (file: rba-dataset.csv)
-
-Policies (applied AFTER the password has been accepted):
-    P0         Perimeter (password only): never asks for extra verification.
-    P1         Zero Trust context: challenge if ANY context feature is new
-               for this user (network ASN, country, device type).
-    P1-strict  Challenge only if TWO OR MORE context features are new.
-    P2         P1 + threat intelligence: also challenge if the IP is on a
-               known attack-IP list ("Is Attack IP" column). This is an
-               UPPER BOUND, because the list in the dataset is perfect.
-
-Metrics (computed on successful sign-ins only, i.e. correct password):
-    Detection rate = challenged account takeovers / all account takeovers
-    Challenge rate = challenged legitimate sign-ins / all legitimate sign-ins
-    Precision      = challenged account takeovers / all challenged sign-ins
-
-A user's "known" values are learned only from that user's earlier
-legitimate successful sign-ins, so attackers cannot poison the history.
-Sign-ins by users with no earlier legitimate sign-in have no history to
-compare against, so they are excluded from the metrics and reported separately.
+rba_experiment.py - Data experiment for RQ3: risk-based sign-in rules on the
+public RBA dataset of Wiefling et al. (Zenodo, doi:10.5281/zenodo.6782156,
+CC BY 4.0).
 
 Usage:
-    pip install pandas numpy
-    python rba_experiment.py rba-dataset.csv
-    python rba_experiment.py rba-dataset.csv --nrows 2000000   # quick test
+    python rba_experiment.py path/to/rba-dataset.zip      # or the extracted rba-dataset.csv
 
-Outputs (next to the script, or in --out):
-    results.csv           the numbers for Table 5.2
-    results_section.txt   paragraph + table to paste into Section 5.3
+Method (see README.md for the full description):
+  1. Pass 1 over the file: find every user with at least one account-takeover
+     (ATO) sign-in.
+  2. Keep all ATO users plus a 5% random sample of the other users
+     (random.Random(42)); each sampled user keeps the complete sign-in history.
+  3. Pass 2: load the sampled users' sign-ins, sort each user's sign-ins by time.
+     A user's history = their EARLIER sign-ins that were successful and not ATO.
+  4. Evaluate only sign-ins with a correct password and a non-empty history.
+  5. Features: country, network (ASN), device = (device type, browser name,
+     OS name), versions removed. A feature is "new" if its value is not in the
+     user's history.
+  6. Rules: P0, P1, P1-strict, P2, single signals, a probabilistic risk score
+     (simplified from Freeman et al., NDSS 2016) and P1 by history length.
+
+Outputs:
+  results.csv  one row per rule
+  README.md    the results table between the RESULTS markers is regenerated
+               from results.csv
 """
 import argparse
+import math
 import os
+import platform
+import random
+import re
 import sys
 import time
+import zipfile
 
 import numpy as np
 import pandas as pd
 
+SEED = 42
+SAMPLE_FRACTION = 0.05
+LEGIT_WEIGHT = 1 / SAMPLE_FRACTION  # inverse sampling fraction = 20
+Z95 = 1.959963984540054
+
 COL_TIME = "Login Timestamp"
 COL_USER = "User ID"
+COL_COUNTRY = "Country"
+COL_ASN = "ASN"
+COL_BROWSER = "Browser Name and Version"
+COL_OS = "OS Name and Version"
+COL_DEVICE = "Device Type"
 COL_OK = "Login Successful"
 COL_ATTACK_IP = "Is Attack IP"
 COL_ATO = "Is Account Takeover"
-# IP address and browser version were tested but left out: in this dataset
-# they are new on about 40% of legitimate sign-ins (dynamic IPs, browser
-# updates), so they mostly flag legitimate users. Country, network (ASN)
-# and device type separate attackers from legitimate users much better.
-FEATURES = {
-    "network (ASN)": "ASN",
-    "country": "Country",
-    "device type": "Device Type",
-}
+ALL_COLS = [COL_TIME, COL_USER, COL_COUNTRY, COL_ASN, COL_BROWSER, COL_OS,
+            COL_DEVICE, COL_OK, COL_ATTACK_IP, COL_ATO]
+
+FEATURES = ["country", "asn", "device"]
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+README_START = "<!-- RESULTS:START (generated from results.csv by rba_experiment.py) -->"
+README_END = "<!-- RESULTS:END -->"
+
+
+# ---------------------------------------------------------------- reading
+
+def read_chunks(path, usecols, chunksize):
+    """Yield DataFrame chunks of the CSV, read directly from a ZIP if given one."""
+    kw = dict(usecols=usecols, chunksize=chunksize, dtype=str, keep_default_na=False)
+    if zipfile.is_zipfile(path):
+        with zipfile.ZipFile(path) as zf:
+            members = [m for m in zf.namelist() if m.lower().endswith(".csv")]
+            if len(members) != 1:
+                sys.exit(f"Expected exactly one CSV in {path}, found {members}")
+            with zf.open(members[0]) as f:
+                yield from pd.read_csv(f, **kw)
+    else:
+        yield from pd.read_csv(path, **kw)
 
 
 def to_bool(s):
-    if s.dtype == bool:
-        return s.to_numpy()
-    return s.astype(str).str.strip().str.lower().isin(["true", "1", "yes"]).to_numpy()
+    return s.str.strip().str.lower().isin(["true", "1"]).to_numpy()
 
 
-def load(path, nrows, chunksize):
-    """Read the CSV in chunks and keep only compact hashed columns."""
-    usecols = [COL_TIME, COL_USER, COL_OK, COL_ATTACK_IP, COL_ATO] + list(FEATURES.values())
-    parts, n = [], 0
+def log(msg):
+    print(msg, file=sys.stderr, flush=True)
+
+
+# Remove the version from "Browser Name and Version" / "OS Name and Version":
+# drop every trailing whitespace-separated token that starts with a digit,
+# e.g. "Chrome Mobile 81.0.4044" -> "Chrome Mobile", "Mac OS X 10.14.6" -> "Mac OS X".
+_VERSION_SUFFIX = re.compile(r"(\s+\d\S*)+$")
+
+
+def strip_version(s):
+    return s.str.strip().str.replace(_VERSION_SUFFIX, "", regex=True)
+
+
+# ---------------------------------------------------------------- pass 1
+
+def pass1(path, chunksize):
+    """Count rows, users and ATO attempts; return the set of all users and of ATO users."""
+    users, ato_users = set(), set()
+    n_rows = n_ato = n_ato_ok = 0
     t0 = time.time()
-    reader = pd.read_csv(path, usecols=usecols, chunksize=chunksize, nrows=nrows,
-                         dtype=str, keep_default_na=False)
-    for chunk in reader:
-        part = pd.DataFrame({
-            "time": pd.to_datetime(chunk[COL_TIME], errors="coerce").to_numpy(),
-            "user": pd.util.hash_pandas_object(chunk[COL_USER], index=False).to_numpy(),
-            "ok": to_bool(chunk[COL_OK]),
-            "attack_ip": to_bool(chunk[COL_ATTACK_IP]),
-            "ato": to_bool(chunk[COL_ATO]),
-        })
-        for short, col in FEATURES.items():
-            part["f_" + short] = pd.util.hash_pandas_object(
-                chunk[col].str.strip(), index=False).to_numpy()
-        parts.append(part)
-        n += len(chunk)
-        print(f"  read {n:,} rows ({time.time() - t0:.0f}s)", file=sys.stderr)
+    for ch in read_chunks(path, [COL_USER, COL_OK, COL_ATO], chunksize):
+        ato = to_bool(ch[COL_ATO])
+        ok = to_bool(ch[COL_OK])
+        u = ch[COL_USER].to_numpy()
+        users.update(u)
+        ato_users.update(u[ato])
+        n_rows += len(ch)
+        n_ato += int(ato.sum())
+        n_ato_ok += int((ato & ok).sum())
+        log(f"  pass 1: {n_rows:,} rows ({time.time() - t0:.0f}s)")
+    return dict(users=users, ato_users=ato_users, n_rows=n_rows,
+                n_ato=n_ato, n_ato_ok=n_ato_ok)
+
+
+# ---------------------------------------------------------------- pass 2
+
+def pass2(path, chunksize, sampled):
+    """Load all sign-ins of the sampled users, keeping the original row order."""
+    parts, offset = [], 0
+    t0 = time.time()
+    for ch in read_chunks(path, ALL_COLS, chunksize):
+        keep = ch[COL_USER].isin(sampled).to_numpy()
+        sub = ch[keep]
+        parts.append(pd.DataFrame({
+            "row": np.arange(offset, offset + len(ch))[keep],
+            "user": sub[COL_USER].to_numpy(),
+            "time": pd.to_datetime(sub[COL_TIME], format="ISO8601").to_numpy(),
+            "country": sub[COL_COUNTRY].str.strip().to_numpy(),
+            "asn": sub[COL_ASN].str.strip().to_numpy(),
+            "device": (sub[COL_DEVICE].str.strip() + "|" + strip_version(sub[COL_BROWSER])
+                       + "|" + strip_version(sub[COL_OS])).to_numpy(),
+            "ok": to_bool(sub[COL_OK]),
+            "attack_ip": to_bool(sub[COL_ATTACK_IP]),
+            "ato": to_bool(sub[COL_ATO]),
+        }))
+        offset += len(ch)
+        log(f"  pass 2: {offset:,} rows read ({time.time() - t0:.0f}s)")
     df = pd.concat(parts, ignore_index=True)
-    # Keep chronological order; the original row order breaks ties.
-    df["row"] = np.arange(len(df))
-    df = df.sort_values(["time", "row"], kind="mergesort").reset_index(drop=True)
-    df["row"] = np.arange(len(df))
+    # Sort each user's sign-ins by time; the original row order breaks ties.
+    return df.sort_values(["user", "time", "row"], kind="mergesort").reset_index(drop=True)
+
+
+# ---------------------------------------------------------------- features
+
+def compute_features(df):
+    """Walk through each user's sign-ins in time order.
+
+    For every sign-in, compare it with the user's history (earlier sign-ins that
+    were successful and not ATO) and record: history length, which features are
+    new, and the risk score sum_f -log p(value_f | user), where
+    p(v | user) = (count of v in history + 1) / (history length + k + 1),
+    k = number of distinct values of f in the history (add-one smoothing over the
+    k seen values plus one bin for unseen values).
+    """
+    n = len(df)
+    n_hist = np.zeros(n, dtype=np.int64)
+    new = {f: np.zeros(n, dtype=bool) for f in FEATURES}
+    score = np.zeros(n, dtype=np.float64)
+
+    users = df["user"].to_numpy()
+    cols = {f: df[f].to_numpy() for f in FEATURES}
+    learn = df["ok"].to_numpy() & ~df["ato"].to_numpy()
+
+    prev_user = None
+    hist_n = 0
+    counts = None
+    for i in range(n):
+        if users[i] != prev_user:
+            prev_user = users[i]
+            hist_n = 0
+            counts = {f: {} for f in FEATURES}
+        n_hist[i] = hist_n
+        s = 0.0
+        for f in FEATURES:
+            c = counts[f].get(cols[f][i], 0)
+            new[f][i] = c == 0
+            s -= math.log((c + 1) / (hist_n + len(counts[f]) + 1))
+        score[i] = s
+        if learn[i]:
+            hist_n += 1
+            for f in FEATURES:
+                v = cols[f][i]
+                counts[f][v] = counts[f].get(v, 0) + 1
+
+    df["n_hist"] = n_hist
+    for f in FEATURES:
+        df["new_" + f] = new[f]
+    df["n_new"] = sum(new[f].astype(np.int8) for f in FEATURES)
+    df["score"] = score
     return df
 
 
-def is_new(df, fcol, learn_mask):
-    """True where (user, value) never appeared in an EARLIER learnable row."""
-    key = pd.util.hash_pandas_object(
-        pd.DataFrame({"u": df["user"], "v": df[fcol]}), index=False).to_numpy()
-    first_seen = (pd.Series(df["row"].to_numpy()[learn_mask], index=key[learn_mask])
-                  .groupby(level=0).min())
-    first = pd.Series(key).map(first_seen).to_numpy()
-    return np.isnan(first) | (first >= df["row"].to_numpy())
+# ---------------------------------------------------------------- metrics
+
+def wilson(k, n, z=Z95):
+    if n == 0:
+        return float("nan"), float("nan")
+    p = k / n
+    denom = 1 + z * z / n
+    centre = (p + z * z / (2 * n)) / denom
+    half = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / denom
+    return max(0.0, centre - half), min(1.0, centre + half)
 
 
-def metrics(challenged, ato):
+def metrics(rule, challenged, ato, auc=float("nan")):
+    challenged = np.asarray(challenged, dtype=bool)
     n_ato, n_legit = int(ato.sum()), int((~ato).sum())
     tp = int((challenged & ato).sum())
     fp = int((challenged & ~ato).sum())
+    lo, hi = wilson(tp, n_ato)
+    w_fp = LEGIT_WEIGHT * fp
     return {
+        "rule": rule,
         "detection": tp / n_ato if n_ato else float("nan"),
+        "ci_low": lo,
+        "ci_high": hi,
         "challenge": fp / n_legit if n_legit else float("nan"),
-        "precision": tp / (tp + fp) if (tp + fp) else float("nan"),
+        "precision": tp / (tp + w_fp) if (tp + w_fp) else float("nan"),
+        "auc": auc,
         "tp": tp, "fp": fp, "n_ato": n_ato, "n_legit": n_legit,
     }
 
 
-def pct(x, digits=2):
-    return "n/a" if np.isnan(x) else f"{100 * x:.{digits}f}%"
+def auc_score(score, ato):
+    """AUC = P(score of a random ATO > score of a random legitimate sign-in), ties count 1/2."""
+    ranks = pd.Series(score).rank(method="average").to_numpy()
+    n_pos, n_neg = int(ato.sum()), int((~ato).sum())
+    return (ranks[ato].sum() - n_pos * (n_pos + 1) / 2) / (n_pos * n_neg)
 
+
+def threshold_for(legit_scores, target):
+    """Smallest threshold t such that the share of legitimate scores > t is at most target."""
+    s = np.sort(legit_scores)
+    cand = np.unique(s)
+    share_above = 1 - np.searchsorted(s, cand, side="right") / len(s)
+    return cand[np.argmax(share_above <= target)]
+
+
+# ---------------------------------------------------------------- README
+
+def fmt_pct(x, digits=2):
+    return "n/a" if pd.isna(x) else f"{100 * x:.{digits}f}%"
+
+
+def results_table(res):
+    lines = ["| Rule | Detection (95% CI) | Challenge rate | Precision (weighted) | AUC | ATO challenged | Legit. challenged |",
+             "|---|---|---|---|---|---|---|"]
+    for r in res.itertuples(index=False):
+        det = "n/a" if pd.isna(r.detection) else f"{fmt_pct(r.detection, 1)} ({fmt_pct(r.ci_low, 1)}–{fmt_pct(r.ci_high, 1)})"
+        auc = "" if pd.isna(r.auc) else f"{r.auc:.3f}"
+        lines.append(f"| {r.rule} | {det} | {fmt_pct(r.challenge)} | {fmt_pct(r.precision, 3)} | {auc} "
+                     f"| {r.tp:,} / {r.n_ato:,} | {r.fp:,} / {r.n_legit:,} |")
+    return "\n".join(lines)
+
+
+def update_readme(results_csv, readme):
+    """Regenerate the table between the RESULTS markers in README.md from results.csv."""
+    res = pd.read_csv(results_csv)
+    with open(readme, encoding="utf-8") as f:
+        text = f.read()
+    a, b = text.index(README_START), text.index(README_END)
+    text = text[:a + len(README_START)] + "\n" + results_table(res) + "\n" + text[b:]
+    with open(readme, "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+# ---------------------------------------------------------------- main
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("csv", help="path to rba-dataset.csv")
-    ap.add_argument("--nrows", type=int, default=None, help="only read the first N rows (quick test)")
+    ap.add_argument("data", help="rba-dataset.zip (from Zenodo) or the extracted rba-dataset.csv")
     ap.add_argument("--chunksize", type=int, default=1_000_000)
-    ap.add_argument("--out", default=os.path.dirname(os.path.abspath(__file__)))
+    ap.add_argument("--out", default=HERE, help="folder for results.csv (default: next to this script)")
+    ap.add_argument("--readme", default=os.path.join(HERE, "README.md"),
+                    help="README whose results table is regenerated ('' to skip)")
     args = ap.parse_args()
 
-    print("Loading dataset ...", file=sys.stderr)
-    df = load(args.csv, args.nrows, args.chunksize)
-    total_rows = len(df)
+    log("Pass 1: finding account-takeover users ...")
+    p1 = pass1(args.data, args.chunksize)
+    other = p1["users"] - p1["ato_users"]
+    sampled_other = random.Random(SEED).sample(sorted(other), round(SAMPLE_FRACTION * len(other)))
+    sampled = p1["ato_users"] | set(sampled_other)
 
-    # History is learned only from legitimate successful sign-ins.
-    learn = df["ok"].to_numpy() & ~df["ato"].to_numpy()
-    print("Computing new-feature flags ...", file=sys.stderr)
-    n_new = np.zeros(len(df), dtype=np.int8)
-    for short in FEATURES:
-        n_new += is_new(df, "f_" + short, learn).astype(np.int8)
+    log("Pass 2: loading sampled users ...")
+    df = pass2(args.data, args.chunksize, sampled)
+    log("Computing features ...")
+    df = compute_features(df)
 
-    # Does the user have at least one earlier legitimate sign-in (history)?
-    rows_arr = df["row"].to_numpy()
-    first_legit = (pd.Series(rows_arr[learn], index=df["user"].to_numpy()[learn])
-                   .groupby(level=0).min())
-    fl = pd.Series(df["user"].to_numpy()).map(first_legit).to_numpy()
-    has_hist = ~(np.isnan(fl) | (fl >= rows_arr))
+    # Only sign-ins with a correct password are evaluated.
+    ok = df[df["ok"]]
+    no_hist = ok["n_hist"] == 0
+    ev = ok[~no_hist]
+    ato = ev["ato"].to_numpy()
+    attack_ip = ev["attack_ip"].to_numpy()
+    n_new = ev["n_new"].to_numpy()
+    score = ev["score"].to_numpy()
 
-    # Evaluate sign-ins where the password was correct AND the user has a
-    # history to compare against. Sign-ins without history are counted and
-    # reported separately (no context check is possible for them).
-    ok_all = df["ok"].to_numpy()
-    n_ok = int(ok_all.sum())
-    no_hist = ok_all & ~has_hist
-    n_nohist = int(no_hist.sum())
-    n_nohist_ato = int((no_hist & df["ato"].to_numpy()).sum())
-    ok = ok_all & has_hist
-    ato = df["ato"].to_numpy()[ok]
-    attack_ip = df["attack_ip"].to_numpy()[ok]
-    n_new = n_new[ok]
-
-    policies = [
-        ("P0 Perimeter (password only)", np.zeros(len(ato), dtype=bool)),
-        ("P1 Zero Trust: context", n_new >= 1),
-        ("P1-strict (two or more new features)", n_new >= 2),
-        ("P2 Context and threat intelligence (upper bound)", (n_new >= 1) | attack_ip),
+    rows = [
+        metrics("P0: password only", np.zeros(len(ev), bool), ato),
+        metrics("P1: any feature new", n_new >= 1, ato),
+        metrics("P1-strict: two or more features new", n_new >= 2, ato),
+        metrics("P2: P1 or attack IP (upper bound)", (n_new >= 1) | attack_ip, ato),
+        metrics("Signal: new country", ev["new_country"], ato),
+        metrics("Signal: new ASN", ev["new_asn"], ato),
+        metrics("Signal: new device", ev["new_device"], ato),
+        metrics("Signal: attack IP", attack_ip, ato),
     ]
-    rows = []
-    for name, ch in policies:
-        m = metrics(ch, ato)
-        m["policy"] = name
-        rows.append(m)
-    res = pd.DataFrame(rows)[["policy", "detection", "challenge", "precision",
-                              "tp", "fp", "n_ato", "n_legit"]]
+    auc = auc_score(score, ato)
+    for target in (0.05, 0.01):
+        t = threshold_for(score[~ato], target)
+        rows.append(metrics(f"Risk score: threshold for {target:.0%} legit. challenge", score > t, ato, auc))
+    hist = ev["n_hist"].to_numpy()
+    for label, lo, hi in (("1-2", 1, 2), ("3-9", 3, 9), ("10+", 10, None)):
+        m = (hist >= lo) if hi is None else (hist >= lo) & (hist <= hi)
+        rows.append(metrics(f"P1, history {label} earlier sign-ins", n_new[m] >= 1, ato[m]))
+
+    res = pd.DataFrame(rows)
     os.makedirs(args.out, exist_ok=True)
-    res.to_csv(os.path.join(args.out, "results.csv"), index=False)
+    results_csv = os.path.join(args.out, "results.csv")
+    res.to_csv(results_csv, index=False)
+    if args.readme:
+        update_readme(results_csv, args.readme)
 
-    # ---------- results_section.txt ----------
-    r = {row["policy"].split()[0]: row for row in rows}
-    p0, p1, p1s, p2 = r["P0"], r["P1"], r["P1-strict"], r["P2"]
-    n_eval = int(ok.sum())
-    feats = ", ".join(list(FEATURES)[:-1]) + " and " + list(FEATURES)[-1]
-    sample_note = (f" For time reasons, only the first {total_rows:,} rows of the dataset were used."
-                   if args.nrows else "")
-    text = f"""5.3 Data Experiment (RQ3)
-
-The experiment replayed {total_rows:,} sign-in attempts from the public RBA dataset of Wiefling et al. [24] in time order.{sample_note} Of these, {n_ok:,} had a correct password, because a context check takes place only after the password is accepted. For each user, the script learned the known values of three context features ({feats}) from that user's earlier legitimate sign-ins, and a feature counted as new if the user had not used that value before. IP address and browser version were tested but left out, because in this dataset they were new on about 40% of legitimate sign-ins and so mostly flagged legitimate users. A context check needs a history to compare against, so {n_nohist:,} sign-ins by users with no earlier legitimate sign-in (including {n_nohist_ato:,} account takeovers) were excluded; in a real portal these first sign-ins would be covered by identity verification at enrolment. The policies were therefore evaluated on {n_eval:,} sign-ins, which include {p0['n_ato']:,} account takeovers and {p0['n_legit']:,} legitimate sign-ins. Detection rate is the share of account takeovers that a policy challenged, challenge rate is the share of legitimate sign-ins that it challenged, and precision is the share of challenged sign-ins that were account takeovers.
-
-The password-only policy (P0) detected none of the account takeovers, because in every one of them the attacker already had the correct password. Adding a context check (P1) raised the detection rate to {pct(p1['detection'])}, while challenging {pct(p1['challenge'])} of legitimate sign-ins (precision {pct(p1['precision'], 3)}). Requiring two or more new features (P1-strict) lowered the challenge rate to {pct(p1s['challenge'])} and detected {pct(p1s['detection'])} of takeovers. Adding threat intelligence on attack IP addresses (P2) detected {pct(p2['detection'])} of takeovers at a challenge rate of {pct(p2['challenge'])}; this is an upper bound, because the attack-IP list in the dataset is complete and correct, which no real list is. Precision is low for every policy because account takeovers are very rare compared with legitimate sign-ins, so most challenged users are legitimate. These results show that context-aware sign-in catches most account takeovers that a password alone cannot, at the cost of asking some legitimate users for a second factor, and that P1-strict gives the best balance between detection and the burden on legitimate users. Because the dataset is synthesized from a non-government SSO service, the numbers show the likely effect of the control, not the performance of any operational portal.
-
-Table 5.2: Detection, challenge and precision of the sign-in policies
-
-| Policy | Detection rate | Challenge rate | Precision |
-|---|---|---|---|
-"""
-    for row in rows:
-        text += f"| {row['policy']} | {pct(row['detection'])} | {pct(row['challenge'])} | {pct(row['precision'], 3)} |\n"
-    text += f"\nCounts: " + "; ".join(
-        f"{row['policy'].split()[0]}: {row['tp']:,} of {row['n_ato']:,} takeovers challenged, "
-        f"{row['fp']:,} of {row['n_legit']:,} legitimate sign-ins challenged" for row in rows) + "\n"
-    with open(os.path.join(args.out, "results_section.txt"), "w", encoding="utf-8") as f:
-        f.write(text)
-
-    print("\n" + res.to_string(index=False))
-    print(f"\nWrote {os.path.join(args.out, 'results.csv')} and results_section.txt")
+    print("\n=== Dataset ===")
+    print(f"Rows (sign-ins):                         {p1['n_rows']:,}")
+    print(f"Users:                                   {len(p1['users']):,}")
+    print(f"ATO users:                               {len(p1['ato_users']):,}")
+    print(f"ATO attempts:                            {p1['n_ato']:,}")
+    print(f"ATO attempts with correct password:      {p1['n_ato_ok']:,}")
+    print("\n=== Sample ===")
+    print(f"Seed:                                    {SEED}")
+    print(f"Sampled users (all ATO + {SAMPLE_FRACTION:.0%} of others):  {len(sampled):,} "
+          f"({len(p1['ato_users']):,} ATO + {len(sampled_other):,} others)")
+    print(f"Sampled sign-ins:                        {len(df):,}")
+    print(f"  excluded, incorrect password:          {int((~df['ok']).sum()):,}")
+    print(f"  excluded, no earlier history:          {int(no_hist.sum()):,} "
+          f"(of which ATO: {int(ok['ato'][no_hist].sum()):,})")
+    print(f"Evaluated legitimate sign-ins:           {int((~ato).sum()):,}")
+    print(f"Evaluated ATO sign-ins:                  {int(ato.sum()):,}")
+    print(f"Legitimate sign-ins from attack IPs:     {int((attack_ip & ~ato).sum()):,}")
+    print(f"Risk-score AUC (ATO vs legitimate):      {auc:.4f}")
+    print("\n=== Environment ===")
+    print(f"Python {platform.python_version()}, pandas {pd.__version__}, numpy {np.__version__}")
+    print("\n=== Results ===")
+    with pd.option_context("display.width", 200, "display.max_columns", 20):
+        print(res.to_string(index=False))
+    print(f"\nWrote {results_csv}" + (f" and updated {args.readme}" if args.readme else ""))
 
 
 if __name__ == "__main__":
